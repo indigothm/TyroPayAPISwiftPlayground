@@ -22,9 +22,25 @@
 //      window.webkit.messageHandlers.paymentResult.postMessage({ ... })
 //
 // 3. The Coordinator's `userContentController(_:didReceive:)` method
-//    receives the dictionary, parses the `status` field, and calls the
-//    `onResult` closure — which ultimately drives the native SwiftUI
-//    navigation back in `ContentView`.
+//    receives the dictionary, parses the `status` and `errorType`
+//    fields, and calls the `onResult` closure — which ultimately drives
+//    the native SwiftUI navigation back in `ContentView`.
+//
+// ## 3-D Secure (3DS) Support
+//
+// TyroJS handles 3DS automatically. There are two flows:
+//
+// • **Frictionless flow** — The issuer authenticates the cardholder
+//   silently using device fingerprinting. No user interaction required.
+//
+// • **Challenge flow** — The issuer shows a challenge (OTP, password,
+//   biometric) inside an iframe or popup. Our `WKUIDelegate` and
+//   `WKNavigationDelegate` support both:
+//   - Iframes load inside the existing WKWebView (handled natively).
+//   - Popup windows are caught by `webView(_:createWebViewWith:...)`,
+//     which opens them in the same WKWebView.
+//   - JavaScript alert/confirm/prompt dialogs (sometimes used by 3DS
+//     challenge pages) are forwarded to native UIAlertControllers.
 //
 // ============================================================================
 
@@ -45,7 +61,7 @@ import WebKit
 ///     switch result {
 ///     case .success:
 ///         // Navigate to confirmation screen
-///     case .failure(let message):
+///     case .failure(let errorType, let errorCode, let message):
 ///         // Navigate to error screen
 ///     }
 /// }
@@ -75,6 +91,11 @@ struct TyroPayWebView: UIViewRepresentable {
         // challenge frames, may embed media).
         configuration.allowsInlineMediaPlayback = true
 
+        // Allow JavaScript to open new windows. Some 3DS challenge
+        // flows open a popup for bank authentication. Without this,
+        // `window.open()` calls would silently fail.
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+
         // Register the JS → Swift message handler.
         // Any call to `window.webkit.messageHandlers.paymentResult.postMessage(...)`
         // in the HTML will be routed to the Coordinator.
@@ -84,7 +105,16 @@ struct TyroPayWebView: UIViewRepresentable {
         )
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
+
+        // Set both delegates so the Coordinator can handle:
+        // • Navigation events (allow iframes, handle failures)
+        // • UI events (3DS popups, JS alert/confirm/prompt dialogs)
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+
+        // Store a reference so the Coordinator can load popup URLs
+        // back into the same web view.
+        context.coordinator.webView = webView
 
         // Enable Safari Web Inspector in debug builds so you can
         // connect Safari → Develop → <Simulator> and inspect the page.
@@ -112,12 +142,18 @@ struct TyroPayWebView: UIViewRepresentable {
 
     // MARK: - Coordinator
     // ────────────────────
-    // The Coordinator acts as:
-    // • `WKScriptMessageHandler` — receives messages from JavaScript.
-    // • `WKNavigationDelegate`   — allows all navigations so the SDK
-    //   resources (scripts, iframes for 3DS, etc.) can load freely.
+    // The Coordinator acts as three delegates:
+    // • `WKScriptMessageHandler` — receives payment result messages
+    //   from JavaScript.
+    // • `WKNavigationDelegate`   — allows all navigations (SDK
+    //   resources, 3DS iframes) and reports network failures.
+    // • `WKUIDelegate`           — handles 3DS popup windows and
+    //   JavaScript alert/confirm/prompt dialogs.
 
-    class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    class Coordinator: NSObject,
+                       WKNavigationDelegate,
+                       WKScriptMessageHandler,
+                       WKUIDelegate {
 
         /// The closure to call when a payment result arrives from JS.
         private let onResult: (PaymentResult) -> Void
@@ -125,6 +161,10 @@ struct TyroPayWebView: UIViewRepresentable {
         /// Tracks whether we've already delivered a result, to avoid
         /// calling `onResult` multiple times for the same payment.
         private var hasDeliveredResult = false
+
+        /// A weak reference to the WKWebView, used to load popup
+        /// navigations (3DS challenge windows) in the same view.
+        weak var webView: WKWebView?
 
         init(onResult: @escaping (PaymentResult) -> Void) {
             self.onResult = onResult
@@ -135,11 +175,16 @@ struct TyroPayWebView: UIViewRepresentable {
         /// Called when JavaScript posts a message to the
         /// `"paymentResult"` handler.
         ///
-        /// Expected message format:
+        /// Expected message format from JS:
         /// ```json
         /// { "status": "SUCCESS" }
         /// // or
-        /// { "status": "ERROR", "error": "Declined by issuer" }
+        /// {
+        ///     "status": "ERROR",
+        ///     "errorType": "CARD_ERROR",
+        ///     "errorCode": "card.declined",
+        ///     "error": "Your card was declined."
+        /// }
         /// ```
         func userContentController(
             _ userContentController: WKUserContentController,
@@ -152,14 +197,20 @@ struct TyroPayWebView: UIViewRepresentable {
                 return
             }
 
-            hasDeliveredResult = true
-
             if status == "SUCCESS" {
+                hasDeliveredResult = true
                 onResult(.success)
             } else {
+                hasDeliveredResult = true
+                let errorType = body["errorType"] as? String ?? "UNKNOWN"
+                let errorCode = body["errorCode"] as? String
                 let errorMessage = body["error"] as? String
                     ?? "Payment was not successful (status: \(status))."
-                onResult(.failure(message: errorMessage))
+                onResult(.failure(
+                    errorType: errorType,
+                    errorCode: errorCode,
+                    message: errorMessage
+                ))
             }
         }
 
@@ -173,6 +224,144 @@ struct TyroPayWebView: UIViewRepresentable {
             decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
         ) {
             decisionHandler(.allow)
+        }
+
+        /// Called when a navigation fails before the response is
+        /// received (e.g. DNS lookup failure, no internet).
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            deliverNetworkError(error)
+        }
+
+        /// Called when a navigation fails after the response started
+        /// (e.g. connection dropped mid-download).
+        func webView(
+            _ webView: WKWebView,
+            didFail navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            deliverNetworkError(error)
+        }
+
+        /// Converts a WKWebView navigation error into a structured
+        /// PaymentResult and delivers it to SwiftUI.
+        private func deliverNetworkError(_ error: Error) {
+            guard !hasDeliveredResult else { return }
+
+            // Ignore the "cancelled" error that fires when the user
+            // navigates away or we load a new page intentionally.
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain,
+               nsError.code == NSURLErrorCancelled {
+                return
+            }
+
+            hasDeliveredResult = true
+            onResult(.failure(
+                errorType: "NETWORK_ERROR",
+                errorCode: "webview.\(nsError.code)",
+                message: error.localizedDescription
+            ))
+        }
+
+        // MARK: WKUIDelegate — 3DS Popup Windows
+
+        /// Called when JavaScript calls `window.open()` (e.g. a 3DS
+        /// challenge page opening in a new window). We load the
+        /// request in the existing WKWebView instead of spawning a
+        /// separate window, which keeps everything in-app.
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            // Load the popup URL in our main web view.
+            if let request = navigationAction.request.url {
+                webView.load(URLRequest(url: request))
+            }
+            // Return nil so WKWebView doesn't try to create a child.
+            return nil
+        }
+
+        // MARK: WKUIDelegate — JavaScript Dialogs
+        // Some 3DS challenge pages use alert(), confirm(), or prompt()
+        // dialogs. WKWebView blocks these by default unless we handle
+        // them in the UI delegate.
+
+        /// Presents a native alert for JavaScript `alert()` calls.
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptAlertPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping @MainActor @Sendable () -> Void
+        ) {
+            let alert = UIAlertController(
+                title: nil, message: message, preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+                completionHandler()
+            })
+            presentAlert(alert)
+        }
+
+        /// Presents a native confirm dialog for JavaScript `confirm()`.
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptConfirmPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
+        ) {
+            let alert = UIAlertController(
+                title: nil, message: message, preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+                completionHandler(false)
+            })
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+                completionHandler(true)
+            })
+            presentAlert(alert)
+        }
+
+        /// Presents a native text input dialog for JavaScript `prompt()`.
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptTextInputPanelWithPrompt prompt: String,
+            defaultText: String?,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping @MainActor @Sendable (String?) -> Void
+        ) {
+            let alert = UIAlertController(
+                title: nil, message: prompt, preferredStyle: .alert
+            )
+            alert.addTextField { textField in
+                textField.text = defaultText
+            }
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+                completionHandler(nil)
+            })
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+                completionHandler(alert.textFields?.first?.text)
+            })
+            presentAlert(alert)
+        }
+
+        /// Helper to present a UIAlertController from the topmost
+        /// view controller in the hierarchy.
+        private func presentAlert(_ alert: UIAlertController) {
+            guard let scene = UIApplication.shared.connectedScenes
+                    .compactMap({ $0 as? UIWindowScene }).first,
+                  var topController = scene.windows.first?.rootViewController else {
+                return
+            }
+            while let presented = topController.presentedViewController {
+                topController = presented
+            }
+            topController.present(alert, animated: true)
         }
     }
 
@@ -411,6 +600,7 @@ struct TyroPayWebView: UIViewRepresentable {
                         e.preventDefault();
                         hideError();
                         setSubmitLoading(true);
+                        pollAttempts = 0; // Reset poll counter for new attempt.
                         try {
                             await tyro.submitPay();
                             checkPaymentResult();
@@ -433,42 +623,98 @@ struct TyroPayWebView: UIViewRepresentable {
                 // ─── Step H: Check the final payment status ───
                 // After submitPay() or a wallet payment completes, we ask
                 // Tyro for the authoritative status of the Pay Request.
+                //
+                // Some statuses are intermediate (the payment is still
+                // in progress) and should NOT navigate away from the
+                // WebView:
+                //   • AWAITING_AUTHENTICATION — 3DS challenge in progress
+                //   • PROCESSING             — Tyro is processing the payment
+                //   • AWAITING_PAYMENT_INPUT  — Waiting for card details
+                //
+                // We poll up to 10 times (every 2 seconds) for these
+                // intermediate states before giving up.
+
+                var pollAttempts = 0;
+                var maxPollAttempts = 10;
+
                 async function checkPaymentResult() {
                     try {
                         var payRequest = await tyro.fetchPayRequest();
-                        if (payRequest.status === 'SUCCESS') {
+                        var status = payRequest.status;
+
+                        if (status === 'SUCCESS') {
                             // Notify Swift → will show native confirmation screen.
                             window.webkit.messageHandlers.paymentResult.postMessage({
                                 status: 'SUCCESS'
                             });
+                            setSubmittingOverlay(false);
+                        } else if (status === 'AWAITING_AUTHENTICATION'
+                                || status === 'PROCESSING') {
+                            // 3DS challenge or processing is still in progress.
+                            // Wait and poll again — do NOT navigate away.
+                            pollAttempts++;
+                            if (pollAttempts < maxPollAttempts) {
+                                setTimeout(checkPaymentResult, 2000);
+                            } else {
+                                // Timeout — the payment took too long to resolve.
+                                setSubmittingOverlay(false);
+                                window.webkit.messageHandlers.paymentResult.postMessage({
+                                    status: 'ERROR',
+                                    errorType: 'THREEDS_ERROR',
+                                    errorCode: 'authentication.timeout',
+                                    error: 'Payment authentication timed out. Please try again.'
+                                });
+                            }
+                        } else if (status === 'AWAITING_PAYMENT_INPUT') {
+                            // User hasn't completed input yet — just hide
+                            // the overlay and let them continue.
+                            setSubmittingOverlay(false);
+                            setSubmitLoading(false);
                         } else {
-                            // Non-success status (e.g. FAILED, VOIDED).
+                            // Terminal non-success status (FAILED, VOIDED, etc.).
+                            setSubmittingOverlay(false);
                             window.webkit.messageHandlers.paymentResult.postMessage({
-                                status: payRequest.status,
-                                error: 'Payment ' + payRequest.status.toLowerCase()
+                                status: status,
+                                errorType: 'CARD_ERROR',
+                                errorCode: 'payment.' + status.toLowerCase(),
+                                error: 'Payment ' + status.toLowerCase()
                                      + '. Please try again.'
                             });
                         }
                     } catch (err) {
+                        setSubmittingOverlay(false);
                         notifySwiftError(err);
                     }
-                    setSubmittingOverlay(false);
                 }
 
                 // ─── Helper: Notify Swift of an error ───
-                // Formats the error and posts it to the Swift message handler.
-                // This causes the native error screen to appear.
+                // Extracts structured error information from the TyroJS
+                // error object and posts it to the Swift message handler.
+                //
+                // TyroJS error objects typically have:
+                //   • type      — Error category (e.g. "CARD_ERROR")
+                //   • errorCode — Machine-readable code (e.g. "card.declined")
+                //   • message   — Human-readable description
+                //
+                // This causes the native error screen to appear with
+                // categorised guidance for the user.
                 function notifySwiftError(error) {
-                    var msg = error && error.errorCode
-                        ? '(' + error.errorCode + ') ' + error.message
+                    var errorType = (error && error.type) ? error.type : 'UNKNOWN';
+                    var errorCode = (error && error.errorCode) ? error.errorCode : null;
+                    var msg = (error && error.message)
+                        ? error.message
                         : (error ? error.toString() : 'An unknown error occurred.');
+
                     // Also show inline so the user sees it in the WebView briefly.
                     var el = document.getElementById('error-message');
-                    el.textContent = msg;
+                    el.textContent = errorCode ? '(' + errorCode + ') ' + msg : msg;
                     el.style.display = 'block';
-                    // Post to Swift → will show native error screen.
+
+                    // Post structured error to Swift → native error screen.
                     window.webkit.messageHandlers.paymentResult.postMessage({
                         status: 'ERROR',
+                        errorType: errorType,
+                        errorCode: errorCode,
                         error: msg
                     });
                 }
